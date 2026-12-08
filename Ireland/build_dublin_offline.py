@@ -153,7 +153,8 @@ def main() -> None:
         db.execute("PRAGMA journal_mode=OFF")
         db.execute("PRAGMA synchronous=OFF")
         db.execute(
-            "CREATE TABLE departures(stop_id TEXT, trip_id TEXT, departure INTEGER)"
+            "CREATE TABLE departures("
+            "stop_id TEXT, trip_id TEXT, departure INTEGER, stop_sequence INTEGER)"
         )
         batch = []
         kept = 0
@@ -162,7 +163,7 @@ def main() -> None:
         route_departure_counts = {}
 
         for row in items(source, "stop_times"):
-            stop_id, trip_id, arrival, departure, _sequence, _headsign, _pickup, _dropoff, _timepoint = row
+            stop_id, trip_id, arrival, departure, sequence, _headsign, _pickup, _dropoff, _timepoint = row
             stop_id, trip_id = str(stop_id), str(trip_id)
             trip = trips.get(trip_id)
             stop = all_stops.get(stop_id)
@@ -175,18 +176,21 @@ def main() -> None:
             departure_value = departure if departure not in (None, "") else arrival
             if departure_value in (None, ""):
                 continue
-            batch.append((stop_id, trip_id, int(departure_value)))
+            batch.append((stop_id, trip_id, int(departure_value), int(sequence)))
             kept += 1
             used_stops.add(stop_id)
             used_services.add(service_id)
             route_departure_counts[route_id] = route_departure_counts.get(route_id, 0) + 1
             if len(batch) >= 25_000:
-                db.executemany("INSERT INTO departures VALUES(?,?,?)", batch)
+                db.executemany("INSERT INTO departures VALUES(?,?,?,?)", batch)
                 batch.clear()
         if batch:
-            db.executemany("INSERT INTO departures VALUES(?,?,?)", batch)
+            db.executemany("INSERT INTO departures VALUES(?,?,?,?)", batch)
         db.execute(
             "CREATE INDEX departures_stop ON departures(stop_id, departure, trip_id)"
+        )
+        db.execute(
+            "CREATE INDEX departures_trip_sequence ON departures(trip_id, stop_sequence)"
         )
         db.commit()
 
@@ -258,6 +262,53 @@ def main() -> None:
             if current_stop is not None:
                 write_stop(current_stop, departures)
 
+            # Select one stable representative trip for every route/direction.
+            # The longest stop sequence best preserves journey variants while
+            # avoiding duplicate paths for every scheduled trip.
+            representatives = {}
+            for trip_id, stop_total in db.execute(
+                "SELECT trip_id, COUNT(*) FROM departures GROUP BY trip_id"
+            ):
+                route_id, _destination, _service_id, direction = trips[trip_id]
+                key = (route_id, direction)
+                candidate = (int(stop_total), trip_id)
+                previous = representatives.get(key)
+                if previous is None or candidate[0] > previous[0] or (
+                    candidate[0] == previous[0] and candidate[1] < previous[1]
+                ):
+                    representatives[key] = candidate
+
+            route_directions = {}
+            for (route_id, direction), (_count, trip_id) in representatives.items():
+                ordered_stops = []
+                path = []
+                for (stop_id,) in db.execute(
+                    "SELECT stop_id FROM departures WHERE trip_id = ? "
+                    "ORDER BY stop_sequence",
+                    (trip_id,),
+                ):
+                    stop = all_stops[stop_id]
+                    ordered_stops.append({
+                        "id": stop_id,
+                        "code": stop["code"],
+                        "name": stop["name"],
+                        "lat": stop["lat"],
+                        "lng": stop["lng"],
+                    })
+                    path.append([stop["lat"], stop["lng"]])
+                route_directions.setdefault(route_id, []).append({
+                    "id": "" if direction is None else str(direction),
+                    "path": path,
+                    "stops": ordered_stops,
+                })
+
+            for route_id, directions in sorted(route_directions.items()):
+                directions.sort(key=lambda item: item["id"])
+                archive.writestr(
+                    f"routes/{route_id}.json",
+                    json.dumps({"directions": directions}, separators=(",", ":")),
+                )
+
     checksum = sha256(output)
     uploaded_at = datetime.now(timezone.utc)
     timestamp = uploaded_at.strftime("%Y%m%dT%H%M%SZ")
@@ -287,6 +338,7 @@ def main() -> None:
             route_id for route_id, route in routes.items()
             if route["agency"] == "WFRD" and route_departure_counts.get(route_id, 0)
         ),
+        "route_layer_count": len(route_directions),
         "manifest_file": str(manifest_path),
     }, indent=2))
 
